@@ -26,8 +26,10 @@ and `api/play.py` under the same domain. No database or model API key is needed.
 ## Model
 
 `backend/model.npz` contains the deployed checkpoint's weights from iteration
-2,220 (44,345 accumulated self-play games). These weights were fine-tuned on
-4,096 search-teacher games before a final update with the original trainer.
+2,221 (44,346 accumulated self-play games). After an earlier 4,096-game
+search-teacher fine-tune, these weights received 24 training passes over the
+training split of 6,144 additional teacher games, followed by one update with
+the original trainer. Teacher games are separate from the self-play count.
 NumPy runs the same 208-input policy/value network;
 `backend/bot.py` preserves its PUCT search and tactical checks. The original game
 engine is copied unchanged into `backend/ultimate_tic_tac_toe.py`.
