@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "api/play.py": {
+      "maxDuration": 30,
+      "excludeFiles": "{node_modules/**,.next/**,out/**,.git/**}"
+    }
+  }
+}

@@ -1,8 +1,8 @@
 'use client';
 
-import { useState, useRef, useMemo } from 'react';
+import { useState, useRef, useMemo, useEffect } from 'react';
 import { OrbitControls, RoundedBox } from '@react-three/drei';
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { Canvas, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 
 // ==========================================
@@ -324,7 +324,7 @@ function SubBoard({ boardState, onCellClick, isActive, wonBy }: SubBoardProps) {
       {wonBy === 'X' && <XShape size={MICRO_BOARD_SIZE * 0.7} />}
       {wonBy === 'O' && <OShape size={MICRO_BOARD_SIZE * 0.7} />}
 
-      {!wonBy && microOffsets.map((pos, localIndex) => (
+      {wonBy !== 'X' && wonBy !== 'O' && microOffsets.map((pos, localIndex) => (
         <group key={localIndex} position={[pos[0], pos[1], 0]}>
           <mesh 
             onClick={(e) => {
@@ -377,6 +377,15 @@ function CameraRig({ activeSubBoard, macroBoard, gameWon, controlsRef }: CameraR
 // ==========================================
 // ULTIMATE TIC TAC TOE MAIN BOARD
 // ==========================================
+interface PlayResponse {
+  moves: number[];
+  turn: 'X' | 'O';
+  cells: ('' | 'X' | 'O')[];
+  boards: ('' | 'X' | 'O' | 'draw')[];
+  legal: number[];
+  winner: 'X' | 'O' | 'draw' | null;
+}
+
 interface UltimateBoardProps {
   onGameWin: (winner: string) => void;
   onTurnChange: (isX: boolean) => void;
@@ -386,6 +395,7 @@ interface UltimateBoardProps {
   macroBoard: (string | null)[];
   setMacroBoard: React.Dispatch<React.SetStateAction<(string | null)[]>>;
   controlsRef: React.RefObject<any>;
+  requestRef: React.RefObject<AbortController | null>;
 }
 
 function UltimateTicTacToeBoard({ 
@@ -396,13 +406,17 @@ function UltimateTicTacToeBoard({
   setActiveSubBoard, 
   macroBoard, 
   setMacroBoard,
-  controlsRef 
+  controlsRef,
+  requestRef
 }: UltimateBoardProps) {
   const [subBoards, setSubBoards] = useState<(string | null)[][]>(
     Array(9).fill(null).map(() => Array(9).fill(null))
   );
   
-  const [isXNext, setIsXNext] = useState<boolean>(true);
+  const [moves, setMoves] = useState<number[]>([]);
+  const [legal, setLegal] = useState<number[]>(Array.from({ length: 81 }, (_, i) => i));
+  const [thinking, setThinking] = useState(false);
+  const [gameOver, setGameOver] = useState(false);
   const [gameWinnerData, setGameWinnerData] = useState<{ winner: string; combo: [number, number, number] } | null>(null);
   const [explosions, setExplosions] = useState<{ id: number; position: [number, number, number]; color: string }[]>([]);
 
@@ -419,63 +433,92 @@ function UltimateTicTacToeBoard({
     ];
     for (const combo of lines) {
       const [a, b, c] = combo;
-      if (board[a] && board[a] === board[b] && board[a] === board[c]) {
+      if ((board[a] === 'X' || board[a] === 'O') && board[a] === board[b] && board[a] === board[c]) {
         return { winner: board[a] as string, combo };
       }
     }
     return null;
   };
 
-  const handleCellClick = (macroIndex: number, localIndex: number) => {
-    if (gameWinnerData) return;
-    if (activeSubBoard !== null && activeSubBoard !== macroIndex && macroBoard[activeSubBoard] === null) {
-      return;
-    }
-    if (macroBoard[macroIndex] !== null) return;
-    if (subBoards[macroIndex][localIndex] !== null) return;
+  const handleCellClick = async (macroIndex: number, localIndex: number) => {
+    const action = macroIndex * 9 + localIndex;
+    if (gameOver || requestRef.current || !legal.includes(action)) return;
 
-    const currentPlayer = isXNext ? 'X' : 'O';
-    SoundFX.playClick(isXNext);
+    const request = new AbortController();
+    requestRef.current = request;
+    const timeout = window.setTimeout(() => request.abort(), 60_000);
+    setThinking(true);
+    onTurnChange(false);
+    onStatusChange('Bot (O) is thinking…');
+    SoundFX.playClick(true);
+    setSubBoards(subBoards.map((board, i) =>
+      i === macroIndex ? board.map((cell, j) => j === localIndex ? 'X' : cell) : board
+    ));
 
-    const newSubBoards = subBoards.map((sb, sIdx) => {
-      if (sIdx !== macroIndex) return sb;
-      const newSb = [...sb];
-      newSb[localIndex] = currentPlayer;
-      return newSb;
-    });
+    try {
+      const response = await fetch('/api/play', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ moves: [...moves, action], side: 'X' }),
+        signal: request.signal,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'The bot could not respond.');
+      if (!data || !Array.isArray(data.cells) || data.cells.length !== 81 ||
+          !Array.isArray(data.boards) || data.boards.length !== 9 ||
+          !Array.isArray(data.moves) || !Array.isArray(data.legal)) {
+        throw new Error('The bot returned an invalid board.');
+      }
+      if (requestRef.current !== request) return;
+      const result: PlayResponse = data;
+      const newMacroBoard = result.boards.map(board => board || null);
+      setSubBoards(Array.from({ length: 9 }, (_, i) =>
+        result.cells.slice(i * 9, i * 9 + 9).map(cell => cell || null)
+      ));
+      setMacroBoard(newMacroBoard);
+      setMoves(result.moves);
+      setLegal(result.legal);
+      setGameOver(result.winner !== null);
+      onTurnChange(result.turn === 'X');
+      if (result.moves.length > moves.length + 1) SoundFX.playClick(false);
 
-    const newMacroBoard = [...macroBoard];
-    const localWinResult = getWinningDetails(newSubBoards[macroIndex]);
-    
-    if (localWinResult && !newMacroBoard[macroIndex]) {
-      newMacroBoard[macroIndex] = localWinResult.winner;
-      SoundFX.playSubWin();
-      const [mx, my] = macroOffsets[macroIndex];
-      triggerExplosion([mx, my, 0.2], localWinResult.winner === 'X' ? '#ef4444' : '#3b82f6');
-    }
-
-    const overallWinResult = getWinningDetails(newMacroBoard);
-    if (overallWinResult) {
-      setGameWinnerData(overallWinResult);
-      onGameWin(overallWinResult.winner);
-      onStatusChange(`Player ${overallWinResult.winner} Wins the Ultimate Game! 🎉`);
-      SoundFX.playMacroWin();
-      triggerExplosion([0, 0, 0.5], overallWinResult.winner === 'X' ? '#ef4444' : '#3b82f6');
-    }
-
-    const nextIsX = !isXNext;
-    setSubBoards(newSubBoards);
-    setMacroBoard(newMacroBoard);
-    setIsXNext(nextIsX);
-    onTurnChange(nextIsX);
-
-    const nextTargetBoard = localIndex;
-    if (newMacroBoard[nextTargetBoard] !== null || newSubBoards[nextTargetBoard].every(cell => cell !== null)) {
-      setActiveSubBoard(null);
-      if (!overallWinResult) onStatusChange("Play in any available sub-board");
-    } else {
-      setActiveSubBoard(nextTargetBoard);
-      if (!overallWinResult) onStatusChange(`Must play in Sub-Board #${nextTargetBoard + 1}`);
+      newMacroBoard.forEach((winner, i) => {
+        if ((winner === 'X' || winner === 'O') && macroBoard[i] !== winner) {
+          SoundFX.playSubWin();
+          const [x, y] = macroOffsets[i];
+          triggerExplosion([x, y, 0.2], winner === 'X' ? '#ef4444' : '#3b82f6');
+        }
+      });
+      const nextBoards = new Set(result.legal.map(move => Math.floor(move / 9)));
+      const nextBoard = nextBoards.size === 1 ? [...nextBoards][0] : null;
+      setActiveSubBoard(nextBoard);
+      if (result.winner === 'draw') {
+        onStatusChange('Draw. Start a new board to play again.');
+      } else if (result.winner) {
+        setGameWinnerData(getWinningDetails(newMacroBoard));
+        onGameWin(result.winner);
+        onStatusChange(result.winner === 'X' ? 'You (X) win!' : 'Bot (O) wins!');
+        SoundFX.playMacroWin();
+        triggerExplosion([0, 0, 0.5], result.winner === 'X' ? '#ef4444' : '#3b82f6');
+      } else {
+        onStatusChange(nextBoard === null
+          ? 'Your turn (X). Play in any available sub-board.'
+          : `Your turn (X). Play in Sub-Board #${nextBoard + 1}.`);
+      }
+    } catch (error) {
+      if (requestRef.current !== request) return;
+      // The API is stateless; keep the confirmed history and let the player retry.
+      setSubBoards(subBoards);
+      onTurnChange(true);
+      const message = request.signal.aborted ? 'The bot timed out.'
+        : error instanceof Error ? error.message : 'Could not reach the bot.';
+      onStatusChange(`${message} Your move was not saved. Click a cell to retry.`);
+    } finally {
+      window.clearTimeout(timeout);
+      if (requestRef.current === request) {
+        requestRef.current = null;
+        setThinking(false);
+      }
     }
   };
 
@@ -486,7 +529,7 @@ function UltimateTicTacToeBoard({
       <CameraRig 
         activeSubBoard={activeSubBoard} 
         macroBoard={macroBoard} 
-        gameWon={gameWinnerData !== null} 
+        gameWon={gameOver}
         controlsRef={controlsRef} 
       />
 
@@ -498,12 +541,8 @@ function UltimateTicTacToeBoard({
       />
 
       {macroOffsets.map((pos, macroIndex) => {
-        const isSubBoardActive = 
-          !gameWinnerData && (
-            activeSubBoard === null || 
-            activeSubBoard === macroIndex || 
-            macroBoard[activeSubBoard] !== null
-          );
+        const isSubBoardActive = !gameOver && !thinking &&
+          legal.some(action => Math.floor(action / 9) === macroIndex);
 
         return (
           <group key={macroIndex} position={[pos[0], pos[1], 0]}>
@@ -542,13 +581,19 @@ export default function GameScene() {
   const [xScore, setXScore] = useState(0);
   const [oScore, setOScore] = useState(0);
   const [isXTurn, setIsXTurn] = useState(true);
-  const [gameStatus, setGameStatus] = useState("Player X's Turn - Play anywhere");
+  const [gameStatus, setGameStatus] = useState("Your turn (X). Play anywhere.");
   const [boardKey, setBoardKey] = useState(0);
   
   const [activeSubBoard, setActiveSubBoard] = useState<number | null>(null);
   const [macroBoard, setMacroBoard] = useState<(string | null)[]>(Array(9).fill(null));
   
   const controlsRef = useRef<any>(null);
+  const requestRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    requestRef.current?.abort();
+    requestRef.current = null;
+  }, []);
 
   const handleGameWin = (winner: string) => {
     if (winner === 'X') setXScore(prev => prev + 1);
@@ -556,11 +601,13 @@ export default function GameScene() {
   };
 
   const handleResetBoard = () => {
+    requestRef.current?.abort();
+    requestRef.current = null;
     setBoardKey(prev => prev + 1);
     setIsXTurn(true);
     setActiveSubBoard(null);
     setMacroBoard(Array(9).fill(null));
-    setGameStatus("Player X's Turn - Play anywhere");
+    setGameStatus("Your turn (X). Play anywhere.");
   };
 
   const handleResetScores = () => {
@@ -579,21 +626,21 @@ export default function GameScene() {
 
         <div className="mt-3 flex items-center gap-6 bg-gray-900/80 backdrop-blur-md border border-gray-800 px-6 py-2.5 rounded-2xl shadow-xl pointer-events-auto">
           <div className="flex items-center gap-2">
-            <span className="w-3 h-3 rounded-full bg-red-500 animate-pulse"></span>
-            <span className="text-gray-300 text-sm font-medium">Player X:</span>
+            <span className={`w-3 h-3 rounded-full bg-red-500 ${isXTurn ? "animate-pulse" : ""}`}></span>
+            <span className="text-gray-300 text-sm font-medium">You (X):</span>
             <span className="text-white font-bold text-lg">{xScore}</span>
           </div>
 
           <div className="h-4 w-[1px] bg-gray-700"></div>
 
           <div className="flex items-center gap-2">
-            <span className="w-3 h-3 rounded-full bg-blue-500"></span>
-            <span className="text-gray-300 text-sm font-medium">Player O:</span>
+            <span className={`w-3 h-3 rounded-full bg-blue-500 ${!isXTurn ? "animate-pulse" : ""}`}></span>
+            <span className="text-gray-300 text-sm font-medium">Bot (O):</span>
             <span className="text-white font-bold text-lg">{oScore}</span>
           </div>
         </div>
 
-        <div className="mt-2 px-4 py-1 rounded-full bg-gray-800/60 border border-gray-700/50 backdrop-blur-sm text-xs font-medium text-gray-300 tracking-wide shadow">
+        <div role="status" aria-live="polite" className="mt-2 px-4 py-1 rounded-full bg-gray-800/60 border border-gray-700/50 backdrop-blur-sm text-xs font-medium text-gray-300 tracking-wide shadow">
           {gameStatus}
         </div>
       </div>
@@ -629,6 +676,7 @@ export default function GameScene() {
           macroBoard={macroBoard}
           setMacroBoard={setMacroBoard}
           controlsRef={controlsRef}
+          requestRef={requestRef}
         />
 
         <OrbitControls ref={controlsRef} enableRotate={true} />
