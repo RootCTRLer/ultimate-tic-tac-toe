@@ -360,13 +360,8 @@ function CameraRig({ activeSubBoard, macroBoard, gameWon, controlsRef }: CameraR
 
     const targetPos = new THREE.Vector3(0, 0, 0);
 
-    // Only focus on a sub-board if the game is NOT won and a restriction exists
-    if (!gameWon && activeSubBoard !== null && macroBoard[activeSubBoard] === null) {
-      const [x, y] = macroOffsets[activeSubBoard];
-      targetPos.set(x, y, 0);
-    }
-
-    // Smoothly interpolate pivot target back to center (0,0,0) or active sub-board
+    // The camera stays centered so the whole board stays in place between turns.
+    // Smoothly interpolate pivot target back to center (0,0,0)
     controlsRef.current.target.lerp(targetPos, delta * 4);
     controlsRef.current.update();
   });
@@ -384,6 +379,19 @@ interface PlayResponse {
   boards: ('' | 'X' | 'O' | 'draw')[];
   legal: number[];
   winner: 'X' | 'O' | 'draw' | null;
+  analysis: Analysis | null;
+}
+
+// Share of the bot's search spent on each of the 81 moves, before its latest move.
+interface Analysis {
+  shares: number[];
+  immediate_win: boolean;
+}
+
+function describeMove(action: number) {
+  const names = ['top left', 'top middle', 'top right', 'middle left', 'center',
+    'middle right', 'bottom left', 'bottom middle', 'bottom right'];
+  return `Board ${Math.floor(action / 9) + 1}, ${names[action % 9]}`;
 }
 
 interface UltimateBoardProps {
@@ -396,6 +404,9 @@ interface UltimateBoardProps {
   setMacroBoard: React.Dispatch<React.SetStateAction<(string | null)[]>>;
   controlsRef: React.RefObject<any>;
   requestRef: React.RefObject<AbortController | null>;
+  analysis: Analysis | null;
+  onAnalysisChange: (analysis: Analysis | null) => void;
+  onMovesChange: (moves: number[]) => void;
 }
 
 function UltimateTicTacToeBoard({ 
@@ -407,7 +418,10 @@ function UltimateTicTacToeBoard({
   macroBoard, 
   setMacroBoard,
   controlsRef,
-  requestRef
+  requestRef,
+  analysis,
+  onAnalysisChange,
+  onMovesChange
 }: UltimateBoardProps) {
   const [subBoards, setSubBoards] = useState<(string | null)[][]>(
     Array(9).fill(null).map(() => Array(9).fill(null))
@@ -448,6 +462,7 @@ function UltimateTicTacToeBoard({
     requestRef.current = request;
     const timeout = window.setTimeout(() => request.abort(), 60_000);
     setThinking(true);
+    onAnalysisChange(null);
     onTurnChange(false);
     onStatusChange('Bot (O) is thinking…');
     SoundFX.playClick(true);
@@ -477,6 +492,8 @@ function UltimateTicTacToeBoard({
       ));
       setMacroBoard(newMacroBoard);
       setMoves(result.moves);
+      onMovesChange(result.moves);
+      onAnalysisChange(result.analysis ?? null);
       setLegal(result.legal);
       setGameOver(result.winner !== null);
       onTurnChange(result.turn === 'X');
@@ -587,6 +604,17 @@ export default function GameScene() {
   const [activeSubBoard, setActiveSubBoard] = useState<number | null>(null);
   const [macroBoard, setMacroBoard] = useState<(string | null)[]>(Array(9).fill(null));
   
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [history, setHistory] = useState<number[]>([]);
+
+  const topMoves = analysis
+    ? analysis.shares
+        .map((share, action) => ({ share, action }))
+        .filter(move => move.share > 0)
+        .sort((a, b) => b.share - a.share)
+        .slice(0, 3)
+    : [];
+
   const controlsRef = useRef<any>(null);
   const requestRef = useRef<AbortController | null>(null);
 
@@ -604,6 +632,8 @@ export default function GameScene() {
     requestRef.current?.abort();
     requestRef.current = null;
     setBoardKey(prev => prev + 1);
+    setAnalysis(null);
+    setHistory([]);
     setIsXTurn(true);
     setActiveSubBoard(null);
     setMacroBoard(Array(9).fill(null));
@@ -645,6 +675,46 @@ export default function GameScene() {
         </div>
       </div>
 
+      {/* --- BOT SEARCH PANEL --- */}
+      <div className="absolute bottom-20 left-6 z-10 w-56 rounded-2xl border border-gray-800 bg-gray-900/80 p-3 text-xs text-gray-300 shadow-xl backdrop-blur-md sm:bottom-6">
+        <h2 className="font-bold text-white">Bot&apos;s last move and top choices</h2>
+        {!analysis ? (
+          <p className="mt-2 text-xs text-gray-400">Shows up after the bot moves.</p>
+        ) : analysis.immediate_win ? (
+          <p className="mt-2 text-xs text-gray-400">The bot saw a winning move and took it without searching.</p>
+        ) : (
+          <>
+            <ol className="mt-2 space-y-1">
+              {topMoves.map((move, i) => (
+                <li key={move.action} className="flex justify-between gap-2">
+                  <span>{i + 1}. {describeMove(move.action)}{i === 0 ? ' (played)' : ''}</span>
+                  <span className="font-bold text-amber-400">{Math.round(move.share * 100)}%</span>
+                </li>
+              ))}
+            </ol>
+            <p className="mt-2 text-xs text-gray-400">How much of its thinking the bot spent on each move before picking one.</p>
+          </>
+        )}
+      </div>
+
+      {/* --- MOVE HISTORY (newest first, hidden on narrow screens) --- */}
+      <div className="absolute bottom-20 right-6 z-10 hidden w-56 rounded-2xl border border-gray-800 bg-gray-900/80 p-3 text-xs text-gray-300 shadow-xl backdrop-blur-md sm:block">
+        <h2 className="font-bold text-white">Move history</h2>
+        {history.length === 0 ? (
+          <p className="mt-2 text-gray-400">No moves yet.</p>
+        ) : (
+          <ol className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+            {history.map((action, i) => (
+              <li key={i}>
+                {i + 1}.{' '}
+                <span className={i % 2 === 0 ? 'text-red-400' : 'text-blue-400'}>{i % 2 === 0 ? 'You' : 'Bot'}</span>
+                : {describeMove(action)}
+              </li>
+            )).reverse()}
+          </ol>
+        )}
+      </div>
+
       {/* --- FLOATING CONTROL BUTTONS --- */}
       <div className="absolute bottom-6 right-6 z-10 flex gap-3 pointer-events-auto">
         <button 
@@ -677,6 +747,9 @@ export default function GameScene() {
           setMacroBoard={setMacroBoard}
           controlsRef={controlsRef}
           requestRef={requestRef}
+          analysis={analysis}
+          onAnalysisChange={setAnalysis}
+          onMovesChange={setHistory}
         />
 
         <OrbitControls ref={controlsRef} enableRotate={true} />

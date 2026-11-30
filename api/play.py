@@ -26,8 +26,13 @@ def play(moves, side):
     except (OSError, ValueError, KeyError) as error:
         raise RuntimeError('The bot is temporarily unavailable.') from error
     turn = 'X' if len(moves) % 2 == 0 else 'O'
+    analysis = None
     if not game.outcome() and turn != side:
-        action = int(search(game, model, simulations=5000).argmax())
+        # An immediate win skips the search, so there are no search shares to show.
+        can_win = any(game.copy().play_unchecked(move) == 1 for move in game.legal_moves())
+        shares = search(game, model, simulations=5000)
+        action = int(shares.argmax())
+        analysis = {'shares': [float(share) for share in shares], 'immediate_win': can_win}
         game.makeMove(action)
         moves.append(action)
         turn = 'O' if turn == 'X' else 'X'
@@ -40,7 +45,7 @@ def play(moves, side):
         'legal': list(game.legal_moves()), 'current_board': game.current_board,
         'winner': symbols[game.outcome()] or None,
         'last_move': moves[-1] if moves else None,
-        'model': metadata,
+        'model': metadata, 'analysis': analysis,
     }
 
 
